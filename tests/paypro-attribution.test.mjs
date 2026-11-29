@@ -83,3 +83,13 @@ test('late attribution endpoint authenticates, preserves identity, and rejects c
  session.status='created';assert.equal((await call(token,{action:'save_checkout_email',email:''})).code,400);
 });
 
+
+test('upsell fallback defaults are 57/37 and transaction actuals take priority',()=>{
+ const {REFERENCE_CHARGE_OFFERS,getUpsellAmount}=load('../api/paypro-webhook.js',['REFERENCE_CHARGE_OFFERS','getUpsellAmount']);
+ for(const [id, expected, historical] of [['133573',57,39],['133574',37,29]]) {
+  const offer=REFERENCE_CHARGE_OFFERS[id];
+  assert.equal(offer.amount,expected);
+  assert.equal(getUpsellAmount({}) || offer.amount,expected);
+  assert.equal(getUpsellAmount({ORDER_TOTAL_AMOUNT:String(historical)}) || offer.amount,historical);
+ }
+});
