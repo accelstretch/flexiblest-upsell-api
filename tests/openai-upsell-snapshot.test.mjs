@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import * as crypto from 'node:crypto';
 
 const source=fs.readFileSync(new URL('../api/paypro-webhook.js',import.meta.url),'utf8')
- .replace(/import\s+[\s\S]*?from\s+['"][^'"]+['"];?/g,'').replace(/export default /g,'');
+ .replace(/import\s+[\s\S]*?from\s+['"][^'"]+['"];?/g,'').replace(/export default /g,'').replace(/export (?=async function|function|const)/g,'');
 async function snapshot(changes={},authChanges={}) {
  let saved;
  const ctx=vm.createContext({process,Buffer,URL,console,...crypto});

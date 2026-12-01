@@ -76,6 +76,7 @@
     "https://api.flexiblest.io/api/paypro-funnel-session";
   var PAYPRO_HOST = "store.payproglobal.com";
   var DATA_KEYS = [
+    "fs_marketing_state", "fs_attribution_origin",
     "fs_touch_id", "fs_touch_at", "fs_previous_paid_touch", "comet_campaign", "comet_ad_group", "comet_keyword",
     "comet_token",
     "comet_fingerprint",
@@ -172,9 +173,93 @@
     return result;
   }
 
+  // v3: recover only a consented, same-site paid sales-to-checkout handoff.
+  // Never infer a pixel token/fingerprint or bypass a current checkout touch.
+  function consentDiagnostics(state) {
+    var result = {fs_marketing_state: state, fs_consent_status: "cmp_not_ready", fs_consent_snapshot_at: new Date().toISOString(), fs_consent_receipt_id: "", fs_consent_receipt_at: ""};
+    try {
+      var raw = String(document.cookie || "").split(";").map(function(v) { return v.trim(); })
+        .filter(function(v) { return v.indexOf("fs-consent=") === 0; })[0];
+      var receipt = raw ? JSON.parse(decodeURIComponent(raw.slice("fs-consent=".length))) : null;
+      if (receipt) {
+        if (!receipt.choices || typeof receipt.choices.marketing !== "boolean") result.fs_consent_status = "receipt_invalid";
+        else {
+          result.fs_consent_status = receipt.choices.marketing ? "stored_marketing_granted" : "stored_marketing_denied";
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(receipt.id || "")) result.fs_consent_receipt_id = receipt.id;
+          if (typeof receipt.timestamp === "number" && receipt.timestamp > 0 && receipt.timestamp <= Date.now() + 300000) result.fs_consent_receipt_at = new Date(receipt.timestamp).toISOString();
+        }
+      } else {
+        var cmp = window.FinsweetConsentPro;
+        if (cmp && cmp.consents && typeof cmp.consents.get === "function") {
+          cmp.consents.get();
+          result.fs_consent_status = "no_stored_choice";
+        }
+      }
+      if (state === "internal" || state === "outside_banner_region") result.fs_consent_status = state;
+      if (window.navigator && window.navigator.globalPrivacyControl === true) result.fs_consent_status = "gpc_denied";
+    } catch (_) { result.fs_consent_status = "diagnostic_error"; }
+    return result;
+  }
+
+  function marketingState() {
+    if (window.fsInternalTraffic) return "internal";
+    if (window.navigator && window.navigator.globalPrivacyControl === true) return "denied";
+    try {
+      var cmp = window.FinsweetConsentPro;
+      if (cmp && cmp.consents && typeof cmp.consents.get === "function") {
+        return cmp.consents.get().marketing === true ? "allowed" : "not_allowed";
+      }
+      var raw = String(document.cookie || "").split(";").map(function(v) { return v.trim(); })
+        .filter(function(v) { return v.indexOf("fs-consent=") === 0; })[0];
+      if (raw) {
+        var receipt = JSON.parse(decodeURIComponent(raw.slice("fs-consent=".length)));
+        if (receipt && receipt.choices && receipt.choices.marketing === false) return "denied";
+        if (receipt && receipt.choices && receipt.choices.marketing === true) return "allowed";
+      }
+      if (window.fsRegionalPriorRejection) return "denied";
+      // This marker is set only by the existing verified out-of-region loader.
+      var loader = document.getElementById && document.getElementById("fs-regional-cometly");
+      if (loader && loader.getAttribute("data-fs-activated") === "true") return "outside_banner_region";
+    } catch (_) {}
+    return "unknown";
+  }
+
+  function recoverSalesReferrer(params, stored, state) {
+    if (state !== "allowed" && state !== "outside_banner_region") return null;
+    var keys = ["fbclid", "fbc", "gclid", "gbraid", "wbraid", "ttclid", "cometly_click_id",
+      "comet_source", "comet_ad_id", "comet_placement", "site_source_name", "ad_id", "placement",
+      "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "campaign_id", "adset_id",
+      "comet_campaign", "comet_ad_group", "comet_keyword"];
+    // Never combine a referrer with a current URL campaign or stored paid touch.
+    if (keys.some(function(key) { return clean(params.get(key)) || clean(stored[key]); })) return null;
+    try {
+      var ref = new URL(document.referrer);
+      if (ref.protocol !== "https:" || !/^(www\.)?flexiblest\.com$/.test(ref.hostname) || ref.port ||
+          !/^\/(accelstretch|accelstretch1|accelstretch-vsl|accelstretch-method)\/?$/.test(ref.pathname)) return null;
+      var source = param(ref.searchParams, ["comet_source", "site_source_name", "utm_source"]);
+      var ad = param(ref.searchParams, ["comet_ad_id", "ad_id"]);
+      if (!/^(fb|ig|facebook|instagram|meta|an|audience_network|messenger)$/i.test(source) ||
+          !/^[0-9]{10,30}$/.test(ad)) return null;
+      var recovered = new URLSearchParams();
+      keys.forEach(function(key) {
+        var value = clean(ref.searchParams.get(key));
+        if (value && key !== "fbc") recovered.set(key, value);
+      });
+      // Recover click evidence, never a caller-provided cookie or visitor identity.
+      var click = recovered.get("fbclid");
+      if (click && !/^[A-Za-z0-9_.~-]{1,2000}$/.test(click)) recovered.delete("fbclid");
+      recovered.set("comet_source", source);
+      recovered.set("comet_ad_id", ad);
+      return {params: recovered, landing: ref.origin + ref.pathname};
+    } catch (_) { return null; }
+  }
+
   function captureAttribution() {
     var stored = readStored();
     var params = new URLSearchParams(window.location.search);
+    var consentState = marketingState();
+    var recovery = recoverSalesReferrer(params, stored, consentState);
+    if (recovery) params = recovery.params;
     var next = Object.assign({}, stored);
     var touchKeys = ["fbclid","fbc","gclid","gbraid","wbraid","ttclid","cometly_click_id",
       "comet_source","comet_ad_id","comet_placement","site_source_name","ad_id","placement",
@@ -254,6 +339,11 @@
       next.landing_page_url = pageUrl();
     }
 
+    if (recovery) {
+      next.landing_page_url = recovery.landing;
+      next.fs_attribution_origin = "consented_sales_referrer_v3";
+    }
+    next.fs_marketing_state = consentState;
     next.latest_page_url = pageUrl();
     next.latest_referrer = clean(document.referrer);
     next.first_referrer =
@@ -261,8 +351,9 @@
     next.updated_at = new Date().toISOString();
 
     touchKeys.forEach(function(key) {if(!next[key]) next[key]="";});
+    if (window.fsStripInternalCometIdentity) window.fsStripInternalCometIdentity(next);
     writeStored(next);
-    return next;
+    return Object.assign(next, consentDiagnostics(consentState));
   }
 
   var pixelFingerprint = "";
@@ -275,6 +366,7 @@
   var completedSession = "";
 
   function refreshPixelIdentity() {
+    if (window.fsInternalTraffic) return;
     attribution = captureAttribution();
     if (!pixelFingerprint && !fingerprintPending && typeof window.cometFingerprint === "function") {
       fingerprintPending = true;
@@ -294,7 +386,10 @@
       if (!sessionId || !intentId || !accessToken || (sessionId === completedSession && openai.allowed !== false)) return;
       var identity = {};
       DATA_KEYS.forEach(function(key) { if (attribution[key]) identity[key] = attribution[key]; });
-      var signature = sessionId + JSON.stringify(identity) + JSON.stringify(openai);
+      ["fs_consent_status", "fs_consent_receipt_id", "fs_consent_receipt_at", "fs_consent_snapshot_at"].forEach(function(key) { identity[key] = attribution[key] || ""; });
+      var stableIdentity = Object.assign({}, identity);
+      delete stableIdentity.fs_consent_snapshot_at;
+      var signature = sessionId + JSON.stringify(stableIdentity) + JSON.stringify(openai);
       if (signature === lastSavedAttribution || typeof nativeFetch !== "function") return;
       savePending = true;
       nativeFetch.call(window, FUNNEL_SESSION_URL, {
@@ -325,6 +420,7 @@
       body.attribution || body.attribution_data || {},
       attribution
     );
+    if (window.fsInternalTraffic) next.attribution = {};
     next.page_url = next.page_url || window.location.href;
     next.referrer_url = next.referrer_url || document.referrer;
     return next;
@@ -365,6 +461,7 @@
   }
 
   function addPayProAttribution(node) {
+    if (window.fsInternalTraffic) return;
     if (!node || node.nodeType !== 1 || node.tagName !== "IFRAME") {
       return;
     }
@@ -435,12 +532,17 @@
 
     var nativeComet = window.comet;
     var wrappedComet = function (eventName, payload) {
+      if (window.fsInternalTraffic) return;
       attribution = captureAttribution();
       var nextPayload =
         payload && typeof payload === "object"
           ? Object.assign({}, payload, attribution)
           : payload;
 
+      // Consent evidence belongs only to the authenticated first-party session.
+      if (nextPayload && typeof nextPayload === "object") {
+        ["fs_consent_status", "fs_consent_receipt_id", "fs_consent_receipt_at", "fs_consent_snapshot_at"].forEach(function(key) { delete nextPayload[key]; });
+      }
       return nativeComet.call(this, eventName, nextPayload);
     };
 

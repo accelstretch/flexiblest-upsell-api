@@ -2376,6 +2376,8 @@ async function purchaseHandler(req, res, authority) {
       has_first_name: Boolean(event.first_name),
       has_last_name: Boolean(event.last_name),
       has_phone: Boolean(event.phone),
+      consent_status: authorization.session?.attribution?.fs_consent_status || "not_recorded",
+      has_consent_receipt: Boolean(authorization.session?.attribution?.fs_consent_receipt_id),
       has_comet_token: Boolean(event.comet_token),
       has_fingerprint: Boolean(event.fingerprint),
       has_ip: Boolean(event.ip),

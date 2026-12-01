@@ -1,3 +1,4 @@
+import { sanitizeConsentDiagnostics } from "../lib/consent-diagnostics.js";
 import { sanitizeOpenAI } from "../lib/openai-conversions.js";
 import crypto from "crypto";
 import { getBrowserRequestIp } from "../lib/visitor-ip.js";
@@ -317,6 +318,7 @@ function sanitizeAttribution(body) {
   }
 
   const fields = {
+    ...sanitizeConsentDiagnostics(nested),
     fs_touch_id: clean(valueFor("fs_touch_id"), 200),
     fs_touch_at: clean(valueFor("fs_touch_at"), 100),
     fs_previous_paid_touch: clean(valueFor("fs_previous_paid_touch"), 8000),
@@ -386,7 +388,7 @@ function sanitizeAttribution(body) {
   const result = {};
 
   Object.entries(fields).forEach(([key, value]) => {
-    if (value) {
+    if (value || (nested.fs_consent_status && key.startsWith("fs_consent_"))) {
       result[key] = value;
     }
   });
@@ -542,6 +544,11 @@ if ARGV[6] ~= "" and ARGV[6] ~= "{}" then
       session["attribution"] = {comet_token=old["comet_token"], comet_fingerprint=old["comet_fingerprint"], fbp=old["fbp"]}
     end
 
+    -- Diagnostics are a replaceable snapshot: renewal must clear old receipt references.
+    if incomingAttribution["fs_consent_status"] then
+      session["attribution"]["fs_consent_receipt_id"] = nil
+      session["attribution"]["fs_consent_receipt_at"] = nil
+    end
     for key, value in pairs(incomingAttribution) do
       if value ~= nil and tostring(value) ~= "" then
         session["attribution"][key] = value

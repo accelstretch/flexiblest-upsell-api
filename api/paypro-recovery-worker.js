@@ -1,3 +1,4 @@
+import { recoveryReviewReason } from "../lib/consent-diagnostics.js";
 import { timingSafeEqual } from 'node:crypto';
 import { redis, getOrder } from '../lib/paypro-financials.js';
 import { drain, PREFIX, completed } from '../lib/paypro-recovery.js';
@@ -98,7 +99,7 @@ export default async function handler(req,res) {
             await redis(['SET',PREFIX+'order-done:'+id,'1','EX','34560000']);
             await redis(['ZREM',PREFIX+'orders-due',id]);recovered++;
           } else {review++;console.error('PAYPRO RECONCILIATION REVIEW',{order_id:id,reason:result.skipped?'not_eligible':'incomplete'});}
-        } catch {review++;console.error('PAYPRO RECONCILIATION REVIEW',{order_id:id});}
+        } catch (error) {review++;console.error('PAYPRO RECONCILIATION REVIEW',{order_id:id,reason:recoveryReviewReason(error)});}
       }
     }
     const pending=Number(await redis(['ZCARD',PREFIX+'orders-due']));

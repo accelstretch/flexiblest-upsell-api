@@ -37,7 +37,7 @@ test('trust platform header precedence and never fall through malformed trusted 
 function load(path,names){
   const raw=fs.readFileSync(new URL(path,import.meta.url),'utf8');
   const ctx=vm.createContext({process:{env:{}},URL,Buffer,console,crypto,...crypto,selectVisitorIp,getBrowserRequestIp});
-  vm.runInContext(raw.replace(/import\s+[\s\S]*?from\s+['"][^'"]+['"];?/g,'').replace(/export default /g,'')+'\nthis.exposed={'+names.join(',')+'}',ctx);
+  vm.runInContext(raw.replace(/import\s+[\s\S]*?from\s+['"][^'"]+['"];?/g,'').replace(/export default /g,'').replace(/export (?=async function|function|const)/g,'')+'\nthis.exposed={'+names.join(',')+'}',ctx);
   return ctx.exposed;
 }
 const {buildCometlyEvent}=load('../api/paypro-webhook.js',['buildCometlyEvent']);
