@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import handler, {processSignedNotification} from '../api/paypro-webhook.js';
+import handler, {processSignedNotification, reconcilePaidOrder} from '../api/paypro-webhook.js';
 import {withFinancials} from '../lib/paypro-financials.js';
 process.env.PAYPRO_VALIDATION_KEY='fixture-validation';
 process.env.KV_REST_API_URL='https://redis.test';
@@ -51,3 +51,8 @@ for(const type of ['OrderRefunded','OrderPartiallyRefunded','OrderChargedBack'])
 test('late charge cannot regrant a currently refunded order',async()=>{reset();orderStatus=3;refunded=77;const res=await send(notification());assert.equal(res.code,200);assert.equal(res.body.access_review_required,true);assert.equal(kajabiCalls().length,0);});
 test('original 57 refund cannot revoke a member-library purchaser',async()=>{reset();await send(notification());const res=await send(notification({PRODUCT_ID:'133573',ORDER_ID:'99000003',ORDER_STATUS:'Refunded',IPN_TYPE_NAME:'OrderRefunded'}));assert.equal(res.code,200);assert.equal(kajabiCalls().length,1);assert.ok(db.get('paypro:member-library:v1:access-review').has('99000003'));});
 test('financial wrapper excludes all 140729 custom events',async()=>{reset();let reports=0;const res=response();await withFinancials(async(req,r)=>r.status(200).json({ok:true}),{method:'POST',body:notification()},res,async()=>{reports++;});assert.equal(reports,0);});
+
+test('authenticated recovery handles standalone member checkout without funnel session identifiers',async()=>{
+ reset();const result=await reconcilePaidOrder('99000001',0,{now:()=>Date.parse('2026-12-05T02:00:00Z'),readOrder:async()=>({orderId:99000001,isTestMode:false,orderStatusId:5,billingRefundedAmount:0,createdAt:'2026-12-05T00:00:00Z',billingTotalPrice:77,billingTotalTaxes:0,billingCurrencyCode:'USD',customFields:{'x-source':'member_library'},customer:{email:'fixture@example.test'},orderItems:[{productId:140729,vendorAccountId:123,orderId:99000001,orderItemId:99000002}]})});
+ assert.equal(result.results.length,1);assert.equal(result.results[0].code,200);assert.equal(result.results[0].body.sent_to_cometly,false);assert.equal(kajabiCalls().length,1);
+});

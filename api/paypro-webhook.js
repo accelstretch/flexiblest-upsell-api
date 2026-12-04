@@ -2555,9 +2555,10 @@ export async function reconcilePaidOrder(orderId, notBefore, {readOrder=getOrder
      new Set(entries.map(([k])=>k)).size!==entries.length)
     throw new Error('recovery_custom_fields_unverified');
   const metadata=Object.fromEntries(entries.filter(([k])=>k.startsWith('x-')));
-  if(!metadata['x-fs_session_id'] || !metadata['x-fs_checkout_intent_id'])
+  const memberLibraryOnly=order.orderItems.every(item=>String(item.productId)===MEMBER_LIBRARY_PRODUCT_ID);
+  if(!memberLibraryOnly && (!metadata['x-fs_session_id'] || !metadata['x-fs_checkout_intent_id']))
     throw new Error('recovery_session_metadata_missing');
-  if(audit) return {audit:true,items:order.orderItems.length,custom_fields_shape:Array.isArray(custom)?'array':'dictionary',session_metadata:true};
+  if(audit) return {audit:true,items:order.orderItems.length,custom_fields_shape:Array.isArray(custom)?'array':'dictionary',session_metadata:!memberLibraryOnly};
   const results=[];
   // Main first: establish the paid session before a later upsell is handled.
   for(const item of [...order.orderItems].sort((a,b)=>Number(String(b.productId)==='133559')-Number(String(a.productId)==='133559'))) {
