@@ -14,6 +14,7 @@ const UPSELL_EVENT_NAME =
   "custom_event_1";
 
 const MAIN_CHECKOUT_PRODUCT_ID = "133559";
+const MEMBER_LIBRARY_PRODUCT_ID = "140729";
 
 const UPSELL_PRODUCT_IDS = new Set([
   "133573",
@@ -32,6 +33,12 @@ const KAJABI_DELIVERY_TTL_SECONDS =
 const KAJABI_LOCK_SECONDS = 120;
 
 const KAJABI_PRODUCT_OFFERS = {
+  "140729": {
+    offerKey: "advanced_fast_track",
+    offerId: "2150621466",
+    activationEnv: "KAJABI_ADVANCED_FAST_TRACK_ACTIVATION_URL",
+    deactivationEnv: "KAJABI_ADVANCED_FAST_TRACK_DEACTIVATION_URL"
+  },
   "133559": {
     offerKey: "accelstretch",
     offerId: "2151012544",
@@ -1728,6 +1735,62 @@ function kajabiResponseAlreadyApplied(status, body) {
   ].some((part) => message.includes(part));
 }
 
+// This checkout shares an existing Kajabi offer. A revoke webhook removes the
+// entire offer, not one PayPro order: refunds must retain access pending review.
+// No advertising sender is called here. PayPro is the financial source of truth.
+function memberLibraryProtectionKey(email) {
+  const identity = createHash("sha256").update(normalizeEmail(email)).digest("hex");
+  return `paypro:member-library:v1:shared-offer:${identity}`;
+}
+
+async function processMemberLibrary(data) {
+  if (isTestMode(data)) return { delivered: false, skipped: true, reason: "test_mode" };
+  const orderId = pick(data, ["ORDER_ID"], 200);
+  if (!/^\d+$/.test(orderId)) throw new Error("Invalid member library order ID");
+  const customer = getCustomer(data);
+  if (!validEmail(customer.email)) throw new Error("Invalid member library customer");
+  // Read the latest authenticated PayPro state, so a delayed charge notification
+  // cannot grant an order already refunded or charged back.
+  const order = await getOrder(orderId);
+  if (String(order.orderId) !== orderId || order.isTestMode !== false ||
+      normalizeEmail(order.customer?.email) !== normalizeEmail(customer.email) ||
+      !Array.isArray(order.orderItems) || order.orderItems.length !== 1 ||
+      String(order.orderItems[0].productId) !== MEMBER_LIBRARY_PRODUCT_ID ||
+      ![3, 4, 5].includes(order.orderStatusId)) {
+    throw new Error("Member library order snapshot unverified");
+  }
+  const net = Number(order.balanceVendorTotalAmount);
+  const refunded = Number(order.balanceRefundedAmount);
+  if (!Number.isFinite(net) || !Number.isFinite(refunded) || refunded < 0 ||
+      !/^[A-Z]{3}$/.test(order.balanceCurrencyCode || "")) {
+    throw new Error("Member library financial snapshot unverified");
+  }
+  const ipnType = pick(data, ["IPN_TYPE_NAME"], 200).toLowerCase();
+  const negative = ["orderrefunded", "orderpartiallyrefunded", "orderchargedback"].includes(ipnType);
+  const review = negative || order.orderStatusId !== 5 || refunded > 0;
+  const record = {
+    order_id: orderId, product_id: MEMBER_LIBRARY_PRODUCT_ID,
+    offer_id: "2150621466", source: "member_library",
+    status: order.orderStatusId, net, refunded,
+    balance_currency: order.balanceCurrencyCode, ipn_type: ipnType,
+    access_review_required: review, sent_to_cometly: false, sent_to_meta: false,
+    checked_at: new Date().toISOString()
+  };
+  // Keep the protection marker without expiration. The existing grant journal
+  // alone expires and cannot prove that a later refund may safely revoke access.
+  await redisCommand(["SET", memberLibraryProtectionKey(customer.email), "1"]);
+  await redisCommand(["SET", `paypro:member-library:v1:order:${orderId}`, JSON.stringify(record)]);
+  if (review) {
+    await redisCommand(["SADD", "paypro:member-library:v1:access-review", orderId]);
+    console.warn("MEMBER LIBRARY ACCESS REVIEW REQUIRED", { order_id: orderId, product_id: MEMBER_LIBRARY_PRODUCT_ID });
+    return { delivered: false, skipped: true, reason: "shared_offer_access_review", reviewRequired: true };
+  }
+  if (!getKajabiAccessAction(data)) return { delivered: false, skipped: true, reason: "non_access_ipn" };
+  const access = await processKajabiAccess(data);
+  if (access.processing) throw new Error("Member library grant busy; retry required");
+  return access;
+}
+
 async function processKajabiAccess(data) {
   const productId = pick(data, ["PRODUCT_ID"], 100);
   const offer = KAJABI_PRODUCT_OFFERS[productId];
@@ -1740,6 +1803,18 @@ async function processKajabiAccess(data) {
   }
 
   const action = getKajabiAccessAction(data);
+
+  if (productId === "133573" && action === "deactivate" && !isTestMode(data)) {
+    const email = getCustomer(data).email;
+    if (!validEmail(email)) throw new Error("Kajabi fulfillment requires a valid customer email");
+    if (await redisCommand(["GET", memberLibraryProtectionKey(email)])) {
+      const orderId = pick(data, ["ORDER_ID"], 200);
+      if (!/^\d+$/.test(orderId)) throw new Error("Invalid shared-offer refund order ID");
+      await redisCommand(["SADD", "paypro:member-library:v1:access-review", orderId]);
+      console.warn("SHARED OFFER REVOKE HELD", { order_id: orderId, product_id: productId });
+      return { applicable: true, delivered: false, skipped: true, reviewRequired: true, reason: "shared_offer_access_review" };
+    }
+  }
 
   if (!action) {
     return {
@@ -2150,6 +2225,18 @@ async function purchaseHandler(req, res, authority) {
       });
     }
 
+    // Product-ID exclusion precedes ALL funnel/upsell classification, including
+    // diagnostic test forwarding. Never trust an inherited offer_step here.
+    if (pick(data, ["PRODUCT_ID"], 100) === MEMBER_LIBRARY_PRODUCT_ID) {
+      const access = await processMemberLibrary(data);
+      return sendSkipped(res, "member_library_advertising_excluded", {
+        sent_to_meta: false, source: "member_library",
+        kajabi_access_updated: access.delivered === true,
+        kajabi_already_updated: access.alreadyDelivered === true,
+        access_review_required: access.reviewRequired === true,
+        kajabi_test_skipped: access.reason === "test_mode"
+      });
+    }
     const kajabiAccess = await processKajabiAccess(data);
 
     const status = pick(
